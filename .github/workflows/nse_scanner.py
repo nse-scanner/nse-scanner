@@ -40,6 +40,13 @@ TF = {  # daily aur weekly candles ke liye pattern ke size alag hote hain
 CFG = dict(TF["daily"])
 def set_tf(name): CFG.clear(); CFG.update(TF[name])
 
+def session_fraction(ts):
+    """Market chalte waqt aaj ki candle adhoori hoti hai; volume ko poore din ke hisaab se scale karne ke liye."""
+    ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
+    if pd.Timestamp(ts).date() != ist.date(): return 1.0
+    mins = ist.hour * 60 + ist.minute - (9 * 60 + 15)
+    return 1.0 if mins >= 375 or mins < 0 else max(mins / 375, 0.15)
+
 def to_weekly(d):
     return d.resample("W-FRI").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
 
@@ -183,6 +190,9 @@ def analyse(sym, raw, tf="daily"):
     set_tf(tf)
     if raw is None or len(raw) < CFG['min_bars']: return None
     df = add_indicators(raw.dropna())
+    if tf == "daily":
+        fr = session_fraction(df.index[-1])
+        if fr < 1: df.loc[df.index[-1], "RVOL"] = df.RVOL.iloc[-1] / fr
     L, P = df.iloc[-1], df.iloc[-2]
     score, notes, patterns = 0, [], []
 
@@ -522,7 +532,12 @@ def main():
     write_html(res, ai, deep)
     print(res[["Symbol", "TF", "Status", "Confidence", "Close", "Bias", "Patterns"]].head(15).to_string(index=False))
     print("\nSaved: scan_results.csv, scan_report.html")
-    telegram("NSE scan top picks:\n" + "\n".join(f"{r.Symbol} [{r.TF}] {r.Status} conf {r.Confidence} {r.Patterns}" for r in top.itertuples()))
+    alerts = res[res.Status.astype(str).str.startswith("Confirmed") & (res.Confidence >= 60)].head(10)
+    if len(alerts):
+        repo = os.getenv("GITHUB_REPOSITORY", "")
+        link = f"\nReport: https://{repo.split('/')[0]}.github.io/{repo.split('/')[1]}/" if "/" in repo else ""
+        telegram("NSE scan - confirmed breakouts (conf>=60):\n" +
+                 "\n".join(f"{r.Symbol} [{r.TF}] conf {r.Confidence} | {r.Patterns[:60]}" for r in alerts.itertuples()) + link)
 
 
 if __name__ == "__main__":
