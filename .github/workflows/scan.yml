@@ -1,1 +1,58 @@
+yaml
+name: NSE Scan
 
+on:
+  schedule:
+    - cron: "0 7 * * 1-5"
+    - cron: "30 10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      index:
+        description: "nifty500, midsmallcap400, smallcap250, midcap150, nifty50"
+        default: "nifty500"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Run scanner
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          INDEX: ${{ github.event.inputs.index || 'nifty500' }}
+        run: |
+          if [ -f "lists/$INDEX.csv" ]; then
+            python nse_scanner.py --csv "lists/$INDEX.csv"
+          else
+            python nse_scanner.py --index "$INDEX"
+          fi
+      - name: Prepare site
+        run: |
+          mkdir site
+          cp scan_report.html site/index.html
+          cp scan_results.csv site/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
