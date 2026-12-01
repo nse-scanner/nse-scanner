@@ -2,12 +2,13 @@ name: NSE Scan
 
 on:
   schedule:
-    - cron: "0 7 * * 1-5"
-    - cron: "30 10 * * 1-5"
+    - cron: "*/30 4-9 * * 1-5"   # har 30 min, 9:30 AM - 3:00 PM IST (Mon-Fri)
+    - cron: "0 10 * * 1-5"       # 3:30 PM IST (market close)
+    - cron: "30 10 * * 1-5"      # 4:00 PM IST (final scan + deep analysis)
   workflow_dispatch:
     inputs:
       index:
-        description: "nifty500, midsmallcap400, smallcap250, midcap150, nifty50"
+        description: "nifty500, nifty750, midsmallcap400, smallcap250, midcap150, nifty50"
         default: "nifty500"
 
 permissions:
@@ -17,7 +18,7 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   scan:
@@ -39,11 +40,12 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           INDEX: ${{ github.event.inputs.index || 'nifty500' }}
+          DEEP: ${{ (github.event.schedule == '30 10 * * 1-5' || github.event_name == 'workflow_dispatch') && '10' || '0' }}
         run: |
           if [ -f "lists/$INDEX.csv" ]; then
-            python nse_scanner.py --csv "lists/$INDEX.csv"
+            python nse_scanner.py --csv "lists/$INDEX.csv" --deep "$DEEP"
           else
-            python nse_scanner.py --index "$INDEX"
+            python nse_scanner.py --index "$INDEX" --deep "$DEEP"
           fi
       - name: Prepare site
         run: |
