@@ -244,11 +244,32 @@ def analyse(sym, raw, tf="daily"):
         lo, hi = L.Close * np.exp(-sig * np.sqrt(days * CFG['bpd'])), L.Close * np.exp(sig * np.sqrt(days * CFG['bpd']))
         return f"{lo:.0f} - {hi:.0f}"
     bull = bias == "BULLISH"
-    return dict(Symbol=sym, TF=tf, Status=status, Confidence=conf, Close=round(L.Close, 2), Score=score, Bias=bias,
+    # ---- buy price / zone, stop loss, sell target (sab ATR + support/resistance ke formula se)
+    action, zone, E = "WAIT", "-", None
+    if bull:
+        if confirmed:
+            E, action = float(L.Close), "BUY (breakout; chase mat karo)"
+            zone = f"{L.Close - 0.5 * atr_v:.0f} - {L.Close:.0f}"
+        elif forming and r1:
+            E, action = r1 * 1.002, "BUY ABOVE trigger (volume ke saath)"
+            zone = f"above {E:.0f}"
+        else:
+            E = float(min(L.Close, L.EMA21))
+            lo_z = max(s1, E - 1.0 * atr_v)
+            if lo_z >= E: lo_z = E - 0.5 * atr_v
+            action = "BUY ON DIP"
+            zone = f"{lo_z:.0f} - {E:.0f}"
+        sl = E - 1.5 * atr_v
+        if E - 3 * atr_v <= s1 < E: sl = min(sl, s1 - 0.5 * atr_v)
+        tgt = E + 2 * (E - sl)
+        if r1 and r1 < tgt: notes.append(f"target se pehle resistance {r1:.0f} par rukawat ho sakti hai")
+    elif bias == "BEARISH":
+        action, zone = "AVOID / SELL", f"exit agar {s1:.0f} ke neeche close ho"
+    return dict(Action=action, BuyZone=zone, Symbol=sym, TF=tf, Status=status, Confidence=conf, Close=round(L.Close, 2), Score=score, Bias=bias,
                 Patterns=" | ".join(patterns) or "-", RSI=round(L.RSI, 1), ADX=round(L.ADX, 1),
                 RVOL=round(L.RVOL, 2),
-                RefSL=round(L.Close - 1.5 * atr_v, 2) if bull else "-",
-                RefTarget=round(L.Close + 3 * atr_v, 2) if bull else "-",
+                RefSL=round(sl, 1) if bull else "-",
+                RefTarget=round(tgt, 1) if bull else "-",
                 Support=round(s1, 1), Resistance1=round(r1, 1) if r1 else "52w high ke paas (upar resistance nahi)",
                 Resistance2=round(r2, 1) if r2 else "-",
                 TargetTime=CFG["label"] if bull else "-",
@@ -445,7 +466,7 @@ td,th{border:1px solid #ccc;padding:5px;font-size:12px;vertical-align:top}th{bac
 <p><b>Last updated: __NOW__</b> (yfinance data, kuch minute delayed ho sakta hai). Cross-check ke liye:
 <a href='https://intern2-collab.github.io/aascans/' target='_blank'>AASCANS</a> (alag tool, alag algorithm).</p>
 <p><small>Status: <b>Confirmed ▲</b> = pattern ka breakout ho chuka, <b>Forming</b> = abhi ban raha hai. Confidence (0-100) = pattern + volume + trend + momentum ka mechanical score, jeet ki probability nahi.
-RefSL/RefTarget sirf BULLISH par, ATR formula (1:2). 1/3/12 Month range = +-1 sigma volatility range, target nahi. Weekly candle chalte hafte mein adhoori hoti hai. Investment advice nahi.</small></p>
+Buy zone / Stop loss / Sell target sirf BULLISH par: entry se ATR aur support ke hisaab se stop loss, aur target = entry + 2x risk (1:2). Ye prices har scan mein current price ke saath badalte hain; target tak pahunchne ki guarantee nahi. 1/3/12 Month range = +-1 sigma volatility range, target nahi. Weekly candle chalte hafte mein adhoori hoti hai. Investment advice nahi.</small></p>
 <div class='bar'>
 <input id='q' placeholder='Symbol search' oninput='render()'>
 <select id='tf' onchange='render()'><option value='all'>Daily + Weekly</option><option value='daily'>Daily</option><option value='weekly'>Weekly</option></select>
@@ -455,7 +476,7 @@ RefSL/RefTarget sirf BULLISH par, ATR formula (1:2). 1/3/12 Month range = +-1 si
 <label>Min confidence <input id='minc' type='number' value='0' min='0' max='100' style='width:60px' oninput='render()'></label>
 <label><input id='onlyb' type='checkbox' onchange='render()'> Confirmed breakouts only</label>
 <span id='cnt'></span></div>
-<div class='wrap'><table><thead><tr><th>Stock</th><th>TF</th><th>Status</th><th>Conf</th><th>Close</th><th>Bias</th><th>Patterns</th><th>RSI</th><th>RVOL</th><th>Support</th><th>Resistance 1 / 2</th><th>RefSL</th><th>RefTarget (time)</th><th>1M range</th><th>3M range</th><th>12M range</th><th>Notes</th></tr></thead>
+<div class='wrap'><table><thead><tr><th>Stock</th><th>TF</th><th>Status</th><th>Conf</th><th>Close</th><th>Action</th><th>Buy price / zone</th><th>Bias</th><th>Patterns</th><th>RSI</th><th>RVOL</th><th>Support</th><th>Resistance 1 / 2</th><th>Stop loss</th><th>Sell target (time)</th><th>1M range</th><th>3M range</th><th>12M range</th><th>Notes</th></tr></thead>
 <tbody id='tb'></tbody></table></div>
 __AI____DEEP__
 <script>
@@ -472,7 +493,7 @@ function render(){
  else rows.sort((a,b)=>cf(b)-cf(a)||b.Confidence-a.Confidence||b.Score-a.Score);
  const cl={BULLISH:'g',BEARISH:'r',NEUTRAL:'n'};
  document.getElementById('tb').innerHTML=rows.map(r=>`<tr><td><b>${esc(r.Symbol)}</b></td><td>${esc(r.TF)}</td><td>${esc(r.Status)}</td>
- <td>${r.Confidence?r.Confidence:'-'}</td><td>${esc(r.Close)}</td><td class='${cl[r.Bias]}'><b>${esc(r.Bias)}</b> (${esc(r.Score)})</td>
+ <td>${r.Confidence?r.Confidence:'-'}</td><td>${esc(r.Close)}</td><td><b>${esc(r.Action)}</b></td><td>${esc(r.BuyZone)}</td><td class='${cl[r.Bias]}'><b>${esc(r.Bias)}</b> (${esc(r.Score)})</td>
  <td>${esc(r.Patterns)}</td><td>${esc(r.RSI)}</td><td>${esc(r.RVOL)}</td><td>${esc(r.Support)}</td><td>${esc(r.Resistance1)}<br>${esc(r.Resistance2)}</td>
  <td>${esc(r.RefSL)}</td><td>${esc(r.RefTarget)}<br><small>${esc(r.TargetTime)}</small></td><td>${esc(r.Range1M)}</td><td>${esc(r.Range3M)}</td><td>${esc(r.Range12M)}</td><td>${esc(r.Notes)}</td></tr>`).join('');
  document.getElementById('cnt').textContent=rows.length+' / '+DATA.length+' rows';
@@ -537,7 +558,7 @@ def main():
         repo = os.getenv("GITHUB_REPOSITORY", "")
         link = f"\nReport: https://{repo.split('/')[0]}.github.io/{repo.split('/')[1]}/" if "/" in repo else ""
         telegram("NSE scan - confirmed breakouts (conf>=60):\n" +
-                 "\n".join(f"{r.Symbol} [{r.TF}] conf {r.Confidence} | {r.Patterns[:60]}" for r in alerts.itertuples()) + link)
+                 "\n".join(f"{r.Symbol} [{r.TF}] conf {r.Confidence} | buy {r.BuyZone} | SL {r.RefSL} | target {r.RefTarget}" for r in alerts.itertuples()) + link)
 
 
 if __name__ == "__main__":
