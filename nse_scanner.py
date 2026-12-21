@@ -40,6 +40,13 @@ TF = {  # daily aur weekly candles ke liye pattern ke size alag hote hain
 CFG = dict(TF["daily"])
 def set_tf(name): CFG.clear(); CFG.update(TF[name])
 
+def session_fraction(ts):
+    """Market chalte waqt aaj ki candle adhoori hoti hai; volume ko poore din ke hisaab se scale karne ke liye."""
+    ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
+    if pd.Timestamp(ts).date() != ist.date(): return 1.0
+    mins = ist.hour * 60 + ist.minute - (9 * 60 + 15)
+    return 1.0 if mins >= 375 or mins < 0 else max(mins / 375, 0.15)
+
 def to_weekly(d):
     return d.resample("W-FRI").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
 
@@ -183,6 +190,9 @@ def analyse(sym, raw, tf="daily"):
     set_tf(tf)
     if raw is None or len(raw) < CFG['min_bars']: return None
     df = add_indicators(raw.dropna())
+    if tf == "daily":
+        fr = session_fraction(df.index[-1])
+        if fr < 1: df.loc[df.index[-1], "RVOL"] = df.RVOL.iloc[-1] / fr
     L, P = df.iloc[-1], df.iloc[-2]
     score, notes, patterns = 0, [], []
 
@@ -234,11 +244,32 @@ def analyse(sym, raw, tf="daily"):
         lo, hi = L.Close * np.exp(-sig * np.sqrt(days * CFG['bpd'])), L.Close * np.exp(sig * np.sqrt(days * CFG['bpd']))
         return f"{lo:.0f} - {hi:.0f}"
     bull = bias == "BULLISH"
-    return dict(Symbol=sym, TF=tf, Status=status, Confidence=conf, Close=round(L.Close, 2), Score=score, Bias=bias,
+    # ---- buy price / zone, stop loss, sell target (sab ATR + support/resistance ke formula se)
+    action, zone, E = "WAIT", "-", None
+    if bull:
+        if confirmed:
+            E, action = float(L.Close), "BUY (breakout; chase mat karo)"
+            zone = f"{L.Close - 0.5 * atr_v:.0f} - {L.Close:.0f}"
+        elif forming and r1:
+            E, action = r1 * 1.002, "BUY ABOVE trigger (volume ke saath)"
+            zone = f"above {E:.0f}"
+        else:
+            E = float(min(L.Close, L.EMA21))
+            lo_z = max(s1, E - 1.0 * atr_v)
+            if lo_z >= E: lo_z = E - 0.5 * atr_v
+            action = "BUY ON DIP"
+            zone = f"{lo_z:.0f} - {E:.0f}"
+        sl = E - 1.5 * atr_v
+        if E - 3 * atr_v <= s1 < E: sl = min(sl, s1 - 0.5 * atr_v)
+        tgt = E + 2 * (E - sl)
+        if r1 and r1 < tgt: notes.append(f"target se pehle resistance {r1:.0f} par rukawat ho sakti hai")
+    elif bias == "BEARISH":
+        action, zone = "AVOID / SELL", f"exit agar {s1:.0f} ke neeche close ho"
+    return dict(Action=action, BuyZone=zone, Symbol=sym, TF=tf, Status=status, Confidence=conf, Close=round(L.Close, 2), Score=score, Bias=bias,
                 Patterns=" | ".join(patterns) or "-", RSI=round(L.RSI, 1), ADX=round(L.ADX, 1),
                 RVOL=round(L.RVOL, 2),
-                RefSL=round(L.Close - 1.5 * atr_v, 2) if bull else "-",
-                RefTarget=round(L.Close + 3 * atr_v, 2) if bull else "-",
+                RefSL=round(sl, 1) if bull else "-",
+                RefTarget=round(tgt, 1) if bull else "-",
                 Support=round(s1, 1), Resistance1=round(r1, 1) if r1 else "52w high ke paas (upar resistance nahi)",
                 Resistance2=round(r2, 1) if r2 else "-",
                 TargetTime=CFG["label"] if bull else "-",
@@ -247,10 +278,15 @@ def analyse(sym, raw, tf="daily"):
 
 
 
+LABEL = {"nifty50": "Nifty 50", "next50": "Next 50", "midcap150": "Midcap 150", "smallcap50": "Smallcap 50",
+         "smallcap100": "Smallcap 100", "smallcap250": "Smallcap 250", "smallcap500": "Smallcap 500", "microcap250": "Microcap 250",
+         "nifty500": "Nifty 500", "midsmallcap400": "MidSmallcap 400", "nifty750": "Nifty 750", "all": "All NSE"}
+
 INDEX_FILES = {  # NSE ki official constituent CSV files
     "nifty50": "ind_nifty50list.csv", "next50": "ind_niftynext50list.csv",
     "midcap150": "ind_niftymidcap150list.csv", "smallcap50": "ind_niftysmallcap50list.csv",
     "smallcap100": "ind_niftysmallcap100list.csv", "smallcap250": "ind_niftysmallcap250list.csv",
+    "smallcap500": "ind_niftysmallcap500list.csv",
     "microcap250": "ind_niftymicrocap250_list.csv", "nifty500": "ind_nifty500list.csv",
     "midsmallcap400": "ind_niftymidsmallcap400list.csv",
 }
@@ -258,6 +294,16 @@ INDEX_FILES = {  # NSE ki official constituent CSV files
 def load_index(name):
     """NSE se index ki latest stock list download karta hai (Colab / apne PC se, internet chahiye)."""
     import io, requests
+    if name == "all":  # NSE ke saare EQ-series stocks
+        for base in ("https://nsearchives.nseindia.com/content/equities/", "https://archives.nseindia.com/content/equities/"):
+            try:
+                r = requests.get(base + "EQUITY_L.csv", headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+                if r.ok and "SYMBOL" in r.text[:300].upper():
+                    return read_symbols_csv(io.StringIO(r.text))
+            except Exception:
+                pass
+        sys.exit("NSE ki poori list download nahi hui. NSE site se 'EQUITY_L.csv' download karke "
+                 "lists/all.csv naam se repo mein upload karein, ya --csv se chalayein.")
     if name == "nifty750":  # Nifty 500 + Microcap 250
         return list(dict.fromkeys(load_index("nifty500") + load_index("microcap250")))
     f = INDEX_FILES[name]
@@ -279,6 +325,8 @@ def read_symbols_csv(src):
     d = pd.read_csv(src)
     d.columns = [c.strip() for c in d.columns]
     low = {c.lower(): c for c in d.columns}
+    if "series" in low:  # sirf EQ series (SME / trade-to-trade hata do)
+        d = d[d[low["series"]].astype(str).str.strip().str.upper() == "EQ"]
     if "symbol" in low:
         col, suf = low["symbol"], ""
     else:
@@ -302,6 +350,33 @@ def fetch(sym, period="2y"):
     if d.empty: return None
     if isinstance(d.columns, pd.MultiIndex): d.columns = d.columns.get_level_values(0)
     return d[["Open", "High", "Low", "Close", "Volume"]]
+
+def fetch_many(symbols, period="2y", chunk=80):
+    """Bahut saare stocks ek saath (batch mein) download karta hai - ek ek karke se kai guna tez."""
+    import yfinance as yf
+    out = {}
+    def run(batch):
+        tick = [x if x.startswith("^") or "." in x else x + ".NS" for x in batch]
+        try:
+            d = yf.download(tick, period=period, interval="1d", auto_adjust=True, group_by="ticker",
+                            threads=True, progress=False)
+        except Exception as e:
+            print("batch download error:", e); return
+        for sym, t in zip(batch, tick):
+            try:
+                x = d[t] if isinstance(d.columns, pd.MultiIndex) else d
+                x = x[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+                if len(x): out[sym] = x
+            except Exception:
+                pass
+    batches = [symbols[i:i + chunk] for i in range(0, len(symbols), chunk)]
+    for i, b in enumerate(batches):
+        print(f"download {i + 1}/{len(batches)}", flush=True); run(b)
+    miss = [x for x in symbols if x not in out]
+    if miss and len(miss) <= 500:
+        print(f"retry {len(miss)} missing stocks", flush=True)
+        for i in range(0, len(miss), 30): run(miss[i:i + 30])
+    return out
 
 def fake(seed, cup=False):
     rng = np.random.default_rng(seed)
@@ -435,37 +510,39 @@ td,th{border:1px solid #ccc;padding:5px;font-size:12px;vertical-align:top}th{bac
 <p><b>Last updated: __NOW__</b> (yfinance data, kuch minute delayed ho sakta hai). Cross-check ke liye:
 <a href='https://intern2-collab.github.io/aascans/' target='_blank'>AASCANS</a> (alag tool, alag algorithm).</p>
 <p><small>Status: <b>Confirmed ▲</b> = pattern ka breakout ho chuka, <b>Forming</b> = abhi ban raha hai. Confidence (0-100) = pattern + volume + trend + momentum ka mechanical score, jeet ki probability nahi.
-RefSL/RefTarget sirf BULLISH par, ATR formula (1:2). 1/3/12 Month range = +-1 sigma volatility range, target nahi. Weekly candle chalte hafte mein adhoori hoti hai. Investment advice nahi.</small></p>
+Buy zone / Stop loss / Sell target sirf BULLISH par: entry se ATR aur support ke hisaab se stop loss, aur target = entry + 2x risk (1:2). Ye prices har scan mein current price ke saath badalte hain; target tak pahunchne ki guarantee nahi. 1/3/12 Month range = +-1 sigma volatility range, target nahi. Weekly candle chalte hafte mein adhoori hoti hai. Investment advice nahi.</small></p>
 <div class='bar'>
 <input id='q' placeholder='Symbol search' oninput='render()'>
 <select id='tf' onchange='render()'><option value='all'>Daily + Weekly</option><option value='daily'>Daily</option><option value='weekly'>Weekly</option></select>
 <select id='pat' onchange='render()'><option value='all'>All patterns</option><option value='BREAKOUT'>Breakout</option><option value='CUP'>Cup &amp; Handle</option><option value='DOUBLE BOTTOM'>Double Bottom</option><option value='BREAKDOWN'>Breakdown</option><option value='DOUBLE TOP'>Double Top</option></select>
+<select id='idx' onchange='render()'><option value='all'>All indices</option><option>Nifty 50</option><option>Midcap 150</option><option>Smallcap 50</option><option>Smallcap 250</option><option>Smallcap 500</option><option>Microcap 250</option><option>Nifty 500</option></select>
 <select id='bias' onchange='render()'><option value='all'>All bias</option><option>BULLISH</option><option>NEUTRAL</option><option>BEARISH</option></select>
 <select id='sort' onchange='render()'><option value='brk'>Sort: breakouts first</option><option value='conf'>Sort: confidence</option><option value='sym'>Sort: symbol</option></select>
 <label>Min confidence <input id='minc' type='number' value='0' min='0' max='100' style='width:60px' oninput='render()'></label>
 <label><input id='onlyb' type='checkbox' onchange='render()'> Confirmed breakouts only</label>
 <span id='cnt'></span></div>
-<div class='wrap'><table><thead><tr><th>Stock</th><th>TF</th><th>Status</th><th>Conf</th><th>Close</th><th>Bias</th><th>Patterns</th><th>RSI</th><th>RVOL</th><th>Support</th><th>Resistance 1 / 2</th><th>RefSL</th><th>RefTarget (time)</th><th>1M range</th><th>3M range</th><th>12M range</th><th>Notes</th></tr></thead>
+<div class='wrap'><table><thead><tr><th>Stock</th><th>Index</th><th>TF</th><th>Status</th><th>Conf</th><th>Close</th><th>Action</th><th>Buy price / zone</th><th>Bias</th><th>Patterns</th><th>RSI</th><th>RVOL</th><th>Support</th><th>Resistance 1 / 2</th><th>Stop loss</th><th>Sell target (time)</th><th>1M range</th><th>3M range</th><th>12M range</th><th>Notes</th></tr></thead>
 <tbody id='tb'></tbody></table></div>
 __AI____DEEP__
 <script>
 const DATA=__DATA__;
 const esc=s=>String(s==null?'-':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function render(){
- const g=id=>document.getElementById(id).value, q=g('q').toUpperCase(), tf=g('tf'), pat=g('pat'), bias=g('bias'),
+ const g=id=>document.getElementById(id).value, q=g('q').toUpperCase(), tf=g('tf'), pat=g('pat'), bias=g('bias'), idx=g('idx'),
   minc=+g('minc')||0, onlyb=document.getElementById('onlyb').checked, sort=g('sort');
- let rows=DATA.filter(r=>(!q||r.Symbol.toUpperCase().includes(q))&&(tf=='all'||r.TF==tf)&&(bias=='all'||r.Bias==bias)
+ let rows=DATA.filter(r=>(!q||r.Symbol.toUpperCase().includes(q))&&(tf=='all'||r.TF==tf)&&(bias=='all'||r.Bias==bias)&&(idx=='all'||String(r.Index).includes(idx))
   &&r.Confidence>=minc&&(pat=='all'||String(r.Patterns).toUpperCase().includes(pat))&&(!onlyb||String(r.Status).startsWith('Confirmed')));
  const cf=r=>String(r.Status).startsWith('Confirmed')?1:0;
  if(sort=='sym')rows.sort((a,b)=>a.Symbol.localeCompare(b.Symbol));
  else if(sort=='conf')rows.sort((a,b)=>b.Confidence-a.Confidence||b.Score-a.Score);
  else rows.sort((a,b)=>cf(b)-cf(a)||b.Confidence-a.Confidence||b.Score-a.Score);
  const cl={BULLISH:'g',BEARISH:'r',NEUTRAL:'n'};
- document.getElementById('tb').innerHTML=rows.map(r=>`<tr><td><b>${esc(r.Symbol)}</b></td><td>${esc(r.TF)}</td><td>${esc(r.Status)}</td>
- <td>${r.Confidence?r.Confidence:'-'}</td><td>${esc(r.Close)}</td><td class='${cl[r.Bias]}'><b>${esc(r.Bias)}</b> (${esc(r.Score)})</td>
+ document.getElementById('tb').innerHTML=rows.slice(0,1500).map(r=>`<tr><td><b>${esc(r.Symbol)}</b></td><td><small>${esc(r.Index)}</small></td><td>${esc(r.TF)}</td><td>${esc(r.Status)}</td>
+ <td>${r.Confidence?r.Confidence:'-'}</td><td>${esc(r.Close)}</td><td><b>${esc(r.Action)}</b></td><td>${esc(r.BuyZone)}</td><td class='${cl[r.Bias]}'><b>${esc(r.Bias)}</b> (${esc(r.Score)})</td>
  <td>${esc(r.Patterns)}</td><td>${esc(r.RSI)}</td><td>${esc(r.RVOL)}</td><td>${esc(r.Support)}</td><td>${esc(r.Resistance1)}<br>${esc(r.Resistance2)}</td>
  <td>${esc(r.RefSL)}</td><td>${esc(r.RefTarget)}<br><small>${esc(r.TargetTime)}</small></td><td>${esc(r.Range1M)}</td><td>${esc(r.Range3M)}</td><td>${esc(r.Range12M)}</td><td>${esc(r.Notes)}</td></tr>`).join('');
- document.getElementById('cnt').textContent=rows.length+' / '+DATA.length+' rows';
+ const u=new Set(rows.map(r=>r.Symbol)).size, ua=new Set(DATA.map(r=>r.Symbol)).size;
+ document.getElementById('cnt').textContent=rows.length+' rows ('+u+' stocks) of '+DATA.length+' rows ('+ua+' stocks scanned)'+(rows.length>1500?' - pehli 1500 dikh rahi hain, filter use karein':'');
 }
 render();
 </script></body></html>"""
@@ -476,38 +553,63 @@ render();
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--file"); ap.add_argument("--demo", action="store_true")
-    ap.add_argument("--index", choices=list(INDEX_FILES) + ["nifty750"], help="nifty500, nifty750 (500+microcap250), midsmallcap400, smallcap250 ...")
+    ap.add_argument("--index", help="ek ya kai (comma se), jaise: nifty500  ya  nifty500,smallcap50  (options: " + ", ".join(list(INDEX_FILES) + ["nifty750", "all"]) + ")")
+    ap.add_argument("--no-tags", action="store_true", help="report mein Index (Smallcap 50 / Nifty 50 ...) wala tag column na banao")
     ap.add_argument("--tf", choices=["daily", "weekly", "both"], default="both", help="candle timeframe (default both)")
     ap.add_argument("--deep", type=int, default=10, help="top N setups ka fundamentals+news+AI analysis (0 = band)")
     ap.add_argument("--csv", help="NSE ya BSE se download ki hui index CSV (BSE 400 MidSmallCap ke liye ye use karein)")
     ap.add_argument("--min-turnover", type=float, default=1.0,
                     help="20-din avg traded value (Rs crore) ka minimum, kam liquid stocks hata deta hai (default 1)")
     a = ap.parse_args()
+    tags = {}
     if a.csv: syms = read_symbols_csv(a.csv)
-    elif a.index: syms = load_index(a.index)
+    elif a.index:
+        names = [n.strip().lower() for n in a.index.split(",") if n.strip()]
+        bad = [n for n in names if n not in INDEX_FILES and n not in ("nifty750", "all")]
+        if bad: sys.exit(f"Galat index: {bad}. Options: {list(INDEX_FILES) + ['nifty750', 'all']}")
+        syms = []
+        for n in names:
+            lst = load_index(n)
+            syms += lst
+            for x in lst: tags.setdefault(x, set()).add(LABEL[n])
+        syms = list(dict.fromkeys(syms))
+        if not a.demo and not a.no_tags:  # Smallcap 50 / Nifty 50 etc. ke tag (filter ke liye)
+            symset = set(syms)
+            for n in ("nifty50", "nifty500", "midcap150", "smallcap50", "smallcap250", "smallcap500", "microcap250"):
+                if n in names: continue
+                try:
+                    for x in load_index(n):
+                        if x in symset: tags.setdefault(x, set()).add(LABEL[n])
+                except SystemExit: pass
     elif a.file: syms = [s.strip().upper() for s in open(a.file)]
     else: syms = NIFTY50
     syms = [s for s in syms if s]
     print(f"{len(syms)} stocks scan honge...")
     tfs = ["daily", "weekly"] if a.tf == "both" else [a.tf]
     period = "6y" if "weekly" in tfs else "2y"
+    data = {} if a.demo else fetch_many(syms, period)
+    stats = {"illiquid": 0, "nodata": 0}
     out = []
     for i, s in enumerate(syms):
         try:
-            raw = fake(i, cup=(i == 0)) if a.demo else fetch(s, period)
+            raw = fake(i, cup=(i == 0)) if a.demo else data.get(s)
             if raw is not None and not a.demo:
                 turn = (raw.Close * raw.Volume).tail(20).mean() / 1e7
                 if turn < a.min_turnover:
-                    print(f"skip {s} (illiquid, avg turnover {turn:.2f} Cr)"); continue
+                    stats["illiquid"] += 1; continue
             got = False
             for tf in tfs:
                 d = raw if tf == "daily" else (to_weekly(raw) if raw is not None else None)
                 r = analyse(s, d, tf)
-                if r: out.append(r); got = True
-            if not got: print(f"skip {s} (data kam/nahi mila)")
+                if r:
+                    r["Index"] = ", ".join(sorted(tags.get(s, []))) or "-"
+                    out.append(r); got = True
+            if not got: stats["nodata"] += 1
         except Exception as e:
             print(f"error {s}: {e}")
     if not out: sys.exit("Koi data nahi mila. Internet / ticker check karein.")
+    print(f"\nUniverse {len(syms)} stocks | illiquid skip {stats['illiquid']} | data kam/nahi mila {stats['nodata']} | "
+          f"scanned {len({r['Symbol'] for r in out})} stocks")
     res = pd.DataFrame(out).sort_values(["Confidence", "Score"], ascending=False)
     res.to_csv("scan_results.csv", index=False)
     top = res[(res.Patterns != "-") | (res.Score.abs() >= 4)].head(10)
@@ -522,7 +624,12 @@ def main():
     write_html(res, ai, deep)
     print(res[["Symbol", "TF", "Status", "Confidence", "Close", "Bias", "Patterns"]].head(15).to_string(index=False))
     print("\nSaved: scan_results.csv, scan_report.html")
-    telegram("NSE scan top picks:\n" + "\n".join(f"{r.Symbol} [{r.TF}] {r.Status} conf {r.Confidence} {r.Patterns}" for r in top.itertuples()))
+    alerts = res[res.Status.astype(str).str.startswith("Confirmed") & (res.Confidence >= 60)].head(10)
+    if len(alerts):
+        repo = os.getenv("GITHUB_REPOSITORY", "")
+        link = f"\nReport: https://{repo.split('/')[0]}.github.io/{repo.split('/')[1]}/" if "/" in repo else ""
+        telegram("NSE scan - confirmed breakouts (conf>=60):\n" +
+                 "\n".join(f"{r.Symbol} [{r.TF}] conf {r.Confidence} | buy {r.BuyZone} | SL {r.RefSL} | target {r.RefTarget}" for r in alerts.itertuples()) + link)
 
 
 if __name__ == "__main__":
