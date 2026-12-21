@@ -280,7 +280,7 @@ def analyse(sym, raw, tf="daily"):
 
 LABEL = {"nifty50": "Nifty 50", "next50": "Next 50", "midcap150": "Midcap 150", "smallcap50": "Smallcap 50",
          "smallcap100": "Smallcap 100", "smallcap250": "Smallcap 250", "smallcap500": "Smallcap 500", "microcap250": "Microcap 250",
-         "nifty500": "Nifty 500", "midsmallcap400": "MidSmallcap 400", "nifty750": "Nifty 750"}
+         "nifty500": "Nifty 500", "midsmallcap400": "MidSmallcap 400", "nifty750": "Nifty 750", "all": "All NSE"}
 
 INDEX_FILES = {  # NSE ki official constituent CSV files
     "nifty50": "ind_nifty50list.csv", "next50": "ind_niftynext50list.csv",
@@ -294,6 +294,16 @@ INDEX_FILES = {  # NSE ki official constituent CSV files
 def load_index(name):
     """NSE se index ki latest stock list download karta hai (Colab / apne PC se, internet chahiye)."""
     import io, requests
+    if name == "all":  # NSE ke saare EQ-series stocks
+        for base in ("https://nsearchives.nseindia.com/content/equities/", "https://archives.nseindia.com/content/equities/"):
+            try:
+                r = requests.get(base + "EQUITY_L.csv", headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+                if r.ok and "SYMBOL" in r.text[:300].upper():
+                    return read_symbols_csv(io.StringIO(r.text))
+            except Exception:
+                pass
+        sys.exit("NSE ki poori list download nahi hui. NSE site se 'EQUITY_L.csv' download karke "
+                 "lists/all.csv naam se repo mein upload karein, ya --csv se chalayein.")
     if name == "nifty750":  # Nifty 500 + Microcap 250
         return list(dict.fromkeys(load_index("nifty500") + load_index("microcap250")))
     f = INDEX_FILES[name]
@@ -315,6 +325,8 @@ def read_symbols_csv(src):
     d = pd.read_csv(src)
     d.columns = [c.strip() for c in d.columns]
     low = {c.lower(): c for c in d.columns}
+    if "series" in low:  # sirf EQ series (SME / trade-to-trade hata do)
+        d = d[d[low["series"]].astype(str).str.strip().str.upper() == "EQ"]
     if "symbol" in low:
         col, suf = low["symbol"], ""
     else:
@@ -338,6 +350,33 @@ def fetch(sym, period="2y"):
     if d.empty: return None
     if isinstance(d.columns, pd.MultiIndex): d.columns = d.columns.get_level_values(0)
     return d[["Open", "High", "Low", "Close", "Volume"]]
+
+def fetch_many(symbols, period="2y", chunk=80):
+    """Bahut saare stocks ek saath (batch mein) download karta hai - ek ek karke se kai guna tez."""
+    import yfinance as yf
+    out = {}
+    def run(batch):
+        tick = [x if x.startswith("^") or "." in x else x + ".NS" for x in batch]
+        try:
+            d = yf.download(tick, period=period, interval="1d", auto_adjust=True, group_by="ticker",
+                            threads=True, progress=False)
+        except Exception as e:
+            print("batch download error:", e); return
+        for sym, t in zip(batch, tick):
+            try:
+                x = d[t] if isinstance(d.columns, pd.MultiIndex) else d
+                x = x[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+                if len(x): out[sym] = x
+            except Exception:
+                pass
+    batches = [symbols[i:i + chunk] for i in range(0, len(symbols), chunk)]
+    for i, b in enumerate(batches):
+        print(f"download {i + 1}/{len(batches)}", flush=True); run(b)
+    miss = [x for x in symbols if x not in out]
+    if miss and len(miss) <= 500:
+        print(f"retry {len(miss)} missing stocks", flush=True)
+        for i in range(0, len(miss), 30): run(miss[i:i + 30])
+    return out
 
 def fake(seed, cup=False):
     rng = np.random.default_rng(seed)
@@ -498,11 +537,12 @@ function render(){
  else if(sort=='conf')rows.sort((a,b)=>b.Confidence-a.Confidence||b.Score-a.Score);
  else rows.sort((a,b)=>cf(b)-cf(a)||b.Confidence-a.Confidence||b.Score-a.Score);
  const cl={BULLISH:'g',BEARISH:'r',NEUTRAL:'n'};
- document.getElementById('tb').innerHTML=rows.map(r=>`<tr><td><b>${esc(r.Symbol)}</b></td><td><small>${esc(r.Index)}</small></td><td>${esc(r.TF)}</td><td>${esc(r.Status)}</td>
+ document.getElementById('tb').innerHTML=rows.slice(0,1500).map(r=>`<tr><td><b>${esc(r.Symbol)}</b></td><td><small>${esc(r.Index)}</small></td><td>${esc(r.TF)}</td><td>${esc(r.Status)}</td>
  <td>${r.Confidence?r.Confidence:'-'}</td><td>${esc(r.Close)}</td><td><b>${esc(r.Action)}</b></td><td>${esc(r.BuyZone)}</td><td class='${cl[r.Bias]}'><b>${esc(r.Bias)}</b> (${esc(r.Score)})</td>
  <td>${esc(r.Patterns)}</td><td>${esc(r.RSI)}</td><td>${esc(r.RVOL)}</td><td>${esc(r.Support)}</td><td>${esc(r.Resistance1)}<br>${esc(r.Resistance2)}</td>
  <td>${esc(r.RefSL)}</td><td>${esc(r.RefTarget)}<br><small>${esc(r.TargetTime)}</small></td><td>${esc(r.Range1M)}</td><td>${esc(r.Range3M)}</td><td>${esc(r.Range12M)}</td><td>${esc(r.Notes)}</td></tr>`).join('');
- document.getElementById('cnt').textContent=rows.length+' / '+DATA.length+' rows';
+ const u=new Set(rows.map(r=>r.Symbol)).size, ua=new Set(DATA.map(r=>r.Symbol)).size;
+ document.getElementById('cnt').textContent=rows.length+' rows ('+u+' stocks) of '+DATA.length+' rows ('+ua+' stocks scanned)'+(rows.length>1500?' - pehli 1500 dikh rahi hain, filter use karein':'');
 }
 render();
 </script></body></html>"""
@@ -513,7 +553,7 @@ render();
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--file"); ap.add_argument("--demo", action="store_true")
-    ap.add_argument("--index", help="ek ya kai (comma se), jaise: nifty500  ya  nifty500,smallcap50  (options: " + ", ".join(list(INDEX_FILES) + ["nifty750"]) + ")")
+    ap.add_argument("--index", help="ek ya kai (comma se), jaise: nifty500  ya  nifty500,smallcap50  (options: " + ", ".join(list(INDEX_FILES) + ["nifty750", "all"]) + ")")
     ap.add_argument("--no-tags", action="store_true", help="report mein Index (Smallcap 50 / Nifty 50 ...) wala tag column na banao")
     ap.add_argument("--tf", choices=["daily", "weekly", "both"], default="both", help="candle timeframe (default both)")
     ap.add_argument("--deep", type=int, default=10, help="top N setups ka fundamentals+news+AI analysis (0 = band)")
@@ -525,8 +565,8 @@ def main():
     if a.csv: syms = read_symbols_csv(a.csv)
     elif a.index:
         names = [n.strip().lower() for n in a.index.split(",") if n.strip()]
-        bad = [n for n in names if n not in INDEX_FILES and n != "nifty750"]
-        if bad: sys.exit(f"Galat index: {bad}. Options: {list(INDEX_FILES) + ['nifty750']}")
+        bad = [n for n in names if n not in INDEX_FILES and n not in ("nifty750", "all")]
+        if bad: sys.exit(f"Galat index: {bad}. Options: {list(INDEX_FILES) + ['nifty750', 'all']}")
         syms = []
         for n in names:
             lst = load_index(n)
@@ -534,11 +574,12 @@ def main():
             for x in lst: tags.setdefault(x, set()).add(LABEL[n])
         syms = list(dict.fromkeys(syms))
         if not a.demo and not a.no_tags:  # Smallcap 50 / Nifty 50 etc. ke tag (filter ke liye)
-            for n in ("nifty50", "midcap150", "smallcap50", "smallcap250", "smallcap500"):
+            symset = set(syms)
+            for n in ("nifty50", "nifty500", "midcap150", "smallcap50", "smallcap250", "smallcap500", "microcap250"):
                 if n in names: continue
                 try:
                     for x in load_index(n):
-                        if x in set(syms): tags.setdefault(x, set()).add(LABEL[n])
+                        if x in symset: tags.setdefault(x, set()).add(LABEL[n])
                 except SystemExit: pass
     elif a.file: syms = [s.strip().upper() for s in open(a.file)]
     else: syms = NIFTY50
@@ -546,14 +587,16 @@ def main():
     print(f"{len(syms)} stocks scan honge...")
     tfs = ["daily", "weekly"] if a.tf == "both" else [a.tf]
     period = "6y" if "weekly" in tfs else "2y"
+    data = {} if a.demo else fetch_many(syms, period)
+    stats = {"illiquid": 0, "nodata": 0}
     out = []
     for i, s in enumerate(syms):
         try:
-            raw = fake(i, cup=(i == 0)) if a.demo else fetch(s, period)
+            raw = fake(i, cup=(i == 0)) if a.demo else data.get(s)
             if raw is not None and not a.demo:
                 turn = (raw.Close * raw.Volume).tail(20).mean() / 1e7
                 if turn < a.min_turnover:
-                    print(f"skip {s} (illiquid, avg turnover {turn:.2f} Cr)"); continue
+                    stats["illiquid"] += 1; continue
             got = False
             for tf in tfs:
                 d = raw if tf == "daily" else (to_weekly(raw) if raw is not None else None)
@@ -561,10 +604,12 @@ def main():
                 if r:
                     r["Index"] = ", ".join(sorted(tags.get(s, []))) or "-"
                     out.append(r); got = True
-            if not got: print(f"skip {s} (data kam/nahi mila)")
+            if not got: stats["nodata"] += 1
         except Exception as e:
             print(f"error {s}: {e}")
     if not out: sys.exit("Koi data nahi mila. Internet / ticker check karein.")
+    print(f"\nUniverse {len(syms)} stocks | illiquid skip {stats['illiquid']} | data kam/nahi mila {stats['nodata']} | "
+          f"scanned {len({r['Symbol'] for r in out})} stocks")
     res = pd.DataFrame(out).sort_values(["Confidence", "Score"], ascending=False)
     res.to_csv("scan_results.csv", index=False)
     top = res[(res.Patterns != "-") | (res.Score.abs() >= 4)].head(10)
